@@ -1,6 +1,7 @@
 package filesystem
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"image"
@@ -526,9 +527,16 @@ func (s *System) createThumb(originalKey, thumbKey, thumbSize string) error {
 	}
 	defer r.Close()
 
-	// create imaging object from the original reader
+	// read the original once so we can compare its size with the encoded thumb
+	// (and avoid re-reading it if we end up caching the original as the thumb)
+	originalBytes, readAllErr := io.ReadAll(r)
+	if readAllErr != nil {
+		return readAllErr
+	}
+
+	// create imaging object from the original bytes
 	// (note: only the first frame for animated image formats)
-	img, decodeErr := imaging.Decode(r, imaging.AutoOrientation(true))
+	img, decodeErr := imaging.Decode(bytes.NewReader(originalBytes), imaging.AutoOrientation(true))
 	if decodeErr != nil {
 		return decodeErr
 	}
@@ -556,6 +564,10 @@ func (s *System) createThumb(originalKey, thumbKey, thumbSize string) error {
 	}
 
 	originalContentType := r.ContentType()
+	if originalContentType == "" || originalContentType == "application/octet-stream" {
+		// fileblob falls back to application/octet-stream when there is no .attrs sidecar
+		originalContentType = mimetype.Detect(originalBytes).String()
+	}
 
 	opts := &blob.WriterOptions{
 		ContentType: originalContentType,
@@ -578,15 +590,29 @@ func (s *System) createThumb(originalKey, thumbKey, thumbSize string) error {
 		format = imaging.PNG
 	}
 
+	// encode in memory first so we can avoid storing a thumb that is larger
+	// than the original (e.g. lossy webp -> lossless png fallback)
+	var encoded bytes.Buffer
+	if err := imaging.Encode(&encoded, thumbImg, format); err != nil {
+		return err
+	}
+
+	thumbBytes := encoded.Bytes()
+	if len(thumbBytes) >= len(originalBytes) {
+		// cache the original bytes under the thumb key instead:
+		// never bigger than the original and no repeated re-encoding on later requests
+		thumbBytes = originalBytes
+		opts.ContentType = originalContentType
+	}
+
 	// open a thumb storage writer (aka. prepare for upload)
 	w, err := s.bucket.NewWriter(s.ctx, thumbKey, opts)
 	if err != nil {
 		return err
 	}
 
-	// thumb encode (aka. upload)
-	err = imaging.Encode(w, thumbImg, format)
-	if err != nil {
+	// thumb upload
+	if _, err := w.Write(thumbBytes); err != nil {
 		w.Close()
 		return err
 	}

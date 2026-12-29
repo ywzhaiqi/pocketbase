@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -910,8 +911,8 @@ func TestFileSystemCreateThumb(t *testing.T) {
 		{"image.png", "thumb_WxHf", "100x100f", "image/png"},
 		// jpg
 		{"image.jpg", "thumb.jpg", "100x100", "image/jpeg"},
-		// webp (should produce png)
-		{"image.webp", "thumb.webp", "100x100", "image/png"},
+		// webp (png thumb would be larger, so it falls back to the original webp)
+		{"image.webp", "thumb.webp", "100x100", "image/webp"},
 		// without extension (should extract the mimetype from its stored ContentType)
 		{"image_noext", "image_noext.jpeg", "100x100", "image/jpeg"},
 	}
@@ -953,6 +954,83 @@ func TestFileSystemCreateThumb(t *testing.T) {
 				t.Fatalf("Expected thumb attrs %s MimeType %q, got %q", s.thumb, s.expectedMimeType, attrsMimeType)
 			}
 		})
+	}
+}
+
+func TestFileSystemCreateThumbFallsBackWhenLarger(t *testing.T) {
+	dir := createTestDir(t)
+	defer os.RemoveAll(dir)
+
+	fsys, err := filesystem.NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fsys.Close()
+
+	// small WebP original: a PNG thumb would be larger, so the original bytes
+	// must be cached as the thumb instead (never bigger than the original).
+	original, err := os.ReadFile(filepath.Join(dir, "image.webp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := fsys.CreateThumb("image.webp", "thumb_fallback.webp", "100x100"); err != nil {
+		t.Fatalf("Unexpected CreateThumb error: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(dir, "thumb_fallback.webp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Fatalf("Expected fallback thumb to equal original bytes (%d), got %d bytes", len(original), len(got))
+	}
+
+	r, err := fsys.GetReader("thumb_fallback.webp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if ct := r.ContentType(); ct != "image/webp" {
+		t.Fatalf("Expected fallback thumb content type image/webp, got %q", ct)
+	}
+
+	// a large image whose thumb is smaller should still be resized & encoded normally
+	bigImg := image.NewRGBA(image.Rect(0, 0, 300, 300))
+	for y := 0; y < 300; y++ {
+		for x := 0; x < 300; x++ {
+			bigImg.SetRGBA(x, y, color.RGBA{R: uint8(x * 7), G: uint8(y * 5), B: uint8((x + y) * 3), A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, bigImg); err != nil {
+		t.Fatal(err)
+	}
+	bigPath := filepath.Join(dir, "big.png")
+	if err := os.WriteFile(bigPath, buf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bigPath+".attrs", []byte(`{"user.content_type":"image/png"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := fsys.CreateThumb("big.png", "thumb_big.png", "50x50"); err != nil {
+		t.Fatalf("Unexpected CreateThumb error: %v", err)
+	}
+	thumbInfo, err := os.Stat(filepath.Join(dir, "thumb_big.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if thumbInfo.Size() >= int64(buf.Len()) {
+		t.Fatalf("Expected resized thumb (%d) to be smaller than original (%d)", thumbInfo.Size(), buf.Len())
+	}
+	thumbReader, err := fsys.GetReader("thumb_big.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer thumbReader.Close()
+	if ct := thumbReader.ContentType(); ct != "image/png" {
+		t.Fatalf("Expected thumb content type image/png, got %q", ct)
 	}
 }
 
