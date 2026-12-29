@@ -71,8 +71,8 @@ func TestFileSystemAttributes(t *testing.T) {
 		expectContentType string
 	}{
 		{"sub1.txt", true, ""},
-		{"test/sub1.txt", false, "application/octet-stream"},
-		{"test/sub2.txt", false, "application/octet-stream"},
+		{"test/sub1.txt", false, "text/plain; charset=utf-8"},
+		{"test/sub2.txt", false, "text/plain; charset=utf-8"},
 		{"image.png", false, "image/png"},
 	}
 
@@ -264,8 +264,11 @@ func TestFileSystemUploadMultipart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to fetch file attributes: %v", err)
 	}
-	if name, ok := attrs.Metadata["original-filename"]; !ok || name != "test" {
-		t.Fatalf("Expected original-filename to be %q, got %q", "test", name)
+	if attrs.ContentType != "text/plain; charset=utf-8" {
+		t.Fatalf("Expected detected ContentType text/plain, got %q", attrs.ContentType)
+	}
+	if _, err := os.Stat(filepath.Join(dir, fileKey+".attrs")); !os.IsNotExist(err) {
+		t.Fatalf("Expected no .attrs sidecar for local upload, got err=%v", err)
 	}
 }
 
@@ -301,8 +304,11 @@ func TestFileSystemUploadFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to fetch file attributes: %v", err)
 	}
-	if name, ok := attrs.Metadata["original-filename"]; !ok || name != file.OriginalName {
-		t.Fatalf("Expected original-filename to be %q, got %q", file.OriginalName, name)
+	if attrs.ContentType != "text/plain; charset=utf-8" {
+		t.Fatalf("Expected detected ContentType text/plain, got %q", attrs.ContentType)
+	}
+	if _, err := os.Stat(filepath.Join(dir, fileKey+".attrs")); !os.IsNotExist(err) {
+		t.Fatalf("Expected no .attrs sidecar for local upload, got err=%v", err)
 	}
 }
 
@@ -367,7 +373,7 @@ func TestFileSystemServe(t *testing.T) {
 			false,
 			map[string]string{
 				"Content-Disposition":     "attachment; filename=test_name.txt",
-				"Content-Type":            "application/octet-stream",
+				"Content-Type":            "text/plain; charset=utf-8",
 				"Content-Length":          "4",
 				"Content-Security-Policy": csp,
 				"Cache-Control":           cacheControl,
@@ -1035,6 +1041,168 @@ func TestFileSystemCreateThumbFallsBackWhenLarger(t *testing.T) {
 }
 
 // ---
+
+func TestFileSystemLocalSkipsAttrsSidecar(t *testing.T) {
+	dir := t.TempDir()
+	src := t.TempDir()
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	srcPath := filepath.Join(src, "source.png")
+	if err := os.WriteFile(srcPath, buf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	fsys, err := filesystem.NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fsys.Close()
+
+	if err := fsys.Upload(buf.Bytes(), "uploaded.png"); err != nil {
+		t.Fatal(err)
+	}
+
+	file, err := filesystem.NewFileFromPath(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file.OriginalName = "source.png"
+	if err := fsys.UploadFile(file, "records/rec_1/file.png"); err != nil {
+		t.Fatal(err)
+	}
+
+	thumbKey := "thumbs_uploaded.png/100x100_uploaded.png"
+	if err := fsys.CreateThumb("uploaded.png", thumbKey, "100x100"); err != nil {
+		t.Fatal(err)
+	}
+
+	var attrsFiles []string
+	if err := filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() && strings.HasSuffix(p, ".attrs") {
+			attrsFiles = append(attrsFiles, p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(attrsFiles) > 0 {
+		t.Fatalf("Expected no .attrs sidecars for local files, got %v", attrsFiles)
+	}
+
+	for _, key := range []string{"uploaded.png", "records/rec_1/file.png", thumbKey} {
+		r, err := fsys.GetReader(key)
+		if err != nil {
+			t.Fatalf("GetReader(%q): %v", key, err)
+		}
+		if ct := r.ContentType(); ct != "image/png" {
+			t.Fatalf("Expected %q ContentType image/png without sidecar, got %q", key, ct)
+		}
+		r.Close()
+	}
+}
+
+func TestFileSystemLocalDetectsContentTypeWithoutAttrs(t *testing.T) {
+	dir := t.TempDir()
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 3, 3))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "image.png"), buf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "empty.bin"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	fsys, err := filesystem.NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fsys.Close()
+
+	attrs, err := fsys.Attributes("image.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attrs.ContentType != "image/png" {
+		t.Fatalf("Expected detected ContentType image/png, got %q", attrs.ContentType)
+	}
+
+	r, err := fsys.GetReader("image.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if ct := r.ContentType(); ct != "image/png" {
+		t.Fatalf("Expected reader ContentType image/png, got %q", ct)
+	}
+
+	emptyAttrs, err := fsys.Attributes("empty.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyAttrs.ContentType != "application/octet-stream" {
+		t.Fatalf("Expected unknown/empty file to stay application/octet-stream, got %q", emptyAttrs.ContentType)
+	}
+}
+
+func TestFileSystemLocalKeepsLegacyAttrs(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "legacy.bin"), []byte("not really a webp"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "legacy.bin.attrs"), []byte(`{"user.content_type":"image/webp"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	fsys, err := filesystem.NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fsys.Close()
+
+	attrs, err := fsys.Attributes("legacy.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attrs.ContentType != "image/webp" {
+		t.Fatalf("Expected legacy sidecar ContentType image/webp, got %q", attrs.ContentType)
+	}
+}
+
+func TestFileSystemServeWithoutAttrs(t *testing.T) {
+	dir := t.TempDir()
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "served.png"), buf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	fsys, err := filesystem.NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fsys.Close()
+
+	res := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	if err := fsys.Serve(res, req, "served.png", "served.png"); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	if got := res.Header().Get("Content-Disposition"); got != "inline; filename=served.png" {
+		t.Fatalf("Expected inline disposition without sidecar, got %q", got)
+	}
+	if got := res.Header().Get("Content-Type"); got != "image/png" {
+		t.Fatalf("Expected image/png without sidecar, got %q", got)
+	}
+}
 
 func createTestDir(t *testing.T) string {
 	dir, err := os.MkdirTemp(os.TempDir(), "pb_test")

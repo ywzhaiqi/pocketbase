@@ -83,6 +83,10 @@ func NewLocal(dirPath string) (*System, error) {
 
 	drv, err := fileblob.New(dirPath, &fileblob.Options{
 		NoTempDir: true,
+		// Skip the per-file ".attrs" sidecar for local storage: its ContentType
+		// is sniffed on read when missing, avoiding 4KB-block overhead for a
+		// ~200 bytes metadata file.
+		Metadata: fileblob.MetadataDontWrite,
 	})
 	if err != nil {
 		return nil, err

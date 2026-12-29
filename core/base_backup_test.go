@@ -55,9 +55,7 @@ func TestCreateBackup(t *testing.T) {
 
 	expectedFiles := []string{
 		`^pb_backup_` + expectedAppNamePrefix + `_\w+\.zip$`,
-		`^pb_backup_` + expectedAppNamePrefix + `_\w+\.zip.attrs$`,
 		"custom",
-		"custom.attrs",
 	}
 
 	if len(entries) != len(expectedFiles) {
@@ -68,10 +66,6 @@ func TestCreateBackup(t *testing.T) {
 	for i, entry := range entries {
 		if !list.ExistInSliceWithRegex(entry.Name(), expectedFiles) {
 			t.Fatalf("[%d] Missing backup file %q", i, entry.Name())
-		}
-
-		if strings.HasSuffix(entry.Name(), ".attrs") {
-			continue
 		}
 
 		path := filepath.Join(backupsDir, entry.Name())

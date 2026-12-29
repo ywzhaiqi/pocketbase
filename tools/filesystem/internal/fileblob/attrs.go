@@ -3,7 +3,12 @@ package fileblob
 import (
 	"encoding/json"
 	"fmt"
+	"mime"
 	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/gabriel-vasile/mimetype"
 )
 
 // Largely copied from gocloud.dev/blob/fileblob to apply the same
@@ -59,26 +64,59 @@ func setAttrs(path string, xa xattrs) error {
 	return f.Close()
 }
 
-// getAttrs looks at the "path.attrs" file to retrieve the attributes and
-// decodes them into a xattrs struct. It doesn't return error when there is no
-// such .attrs file.
-func getAttrs(path string) (xattrs, error) {
+// readAttrs looks at the "path.attrs" file to retrieve the attributes and
+// decodes them into a xattrs struct.
+// The second return value reports whether the sidecar file exists.
+func readAttrs(path string) (xattrs, bool, error) {
 	f, err := os.Open(path + attrsExt)
 	if err != nil {
 		if os.IsNotExist(err) {
-			// Handle gracefully for non-existent .attr files.
-			return xattrs{
-				ContentType: "application/octet-stream",
-			}, nil
+			return xattrs{}, false, nil
 		}
-		return xattrs{}, err
+		return xattrs{}, false, err
 	}
 
 	xa := new(xattrs)
 	if err := json.NewDecoder(f).Decode(xa); err != nil {
 		f.Close()
-		return xattrs{}, err
+		return xattrs{}, true, err
 	}
 
-	return *xa, f.Close()
+	return *xa, true, f.Close()
+}
+
+// getAttrs returns the stored sidecar attributes. When the sidecar is missing
+// (e.g. local files written without metadata), it derives the ContentType from
+// the file content/extension instead of defaulting to application/octet-stream.
+func getAttrs(path string) (xattrs, error) {
+	xa, found, err := readAttrs(path)
+	if err != nil {
+		return xattrs{}, err
+	}
+	if found {
+		return xa, nil
+	}
+	return xattrs{
+		ContentType: detectContentType(path),
+	}, nil
+}
+
+// detectContentType sniffs the content type from the file content and falls
+// back to the extension for empty or unrecognized files.
+func detectContentType(path string) string {
+	if fi, err := os.Stat(path); err == nil && fi.Size() > 0 {
+		if f, err := os.Open(path); err == nil {
+			mt, detectErr := mimetype.DetectReader(f)
+			f.Close()
+			if detectErr == nil && mt != nil {
+				if ct := mt.String(); ct != "" && ct != "application/octet-stream" {
+					return ct
+				}
+			}
+		}
+	}
+	if ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(path))); ct != "" {
+		return ct
+	}
+	return "application/octet-stream"
 }

@@ -264,7 +264,7 @@ func (drv *driver) ListPaged(ctx context.Context, opts *blob.ListOptions) (*blob
 		}
 
 		var md5 []byte
-		if xa, err := getAttrs(path); err == nil {
+		if xa, _, err := readAttrs(path); err == nil {
 			// Note: we only have the MD5 hash for blobs that we wrote.
 			// For other blobs, md5 will remain nil.
 			md5 = xa.MD5
